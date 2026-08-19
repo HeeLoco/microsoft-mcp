@@ -60,7 +60,11 @@ claude
 - **`search_emails`** - Search emails by query
 
 ### Calendar Tools
-- **`list_events`** - List calendar events with details
+
+> Fork note (HeeLoco): `list_calendars` and the calendar selection on `list_events` are additions of this fork — upstream only reads the primary calendar.
+
+- **`list_calendars`** - List all calendars, own and shared with the user
+- **`list_events`** - List calendar events with details (optionally from a specific calendar via `calendar_id`/`calendar_name`, or `all_calendars=True`)
 - **`get_event`** - Get specific event details
 - **`create_event`** - Create events with location and attendees
 - **`update_event`** - Reschedule or modify events

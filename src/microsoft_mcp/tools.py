@@ -471,14 +471,70 @@ def reply_all_email(account_id: str, email_id: str, body: str) -> dict[str, str]
     return {"status": "sent"}
 
 
+CALENDAR_SELECT = "id,name,owner,canEdit,canShare,isDefaultCalendar,color"
+
+
+def _resolve_calendar_ids(
+    account_id: str,
+    calendar_id: str | None,
+    calendar_name: str | None,
+    all_calendars: bool,
+) -> list[tuple[str | None, str]]:
+    """Return [(calendar_id_or_None_for_default, calendar_name)] to query."""
+    if all_calendars:
+        cals = list(
+            graph.request_paginated(
+                "/me/calendars", account_id, params={"$select": "id,name"}
+            )
+        )
+        return [(c["id"], c["name"]) for c in cals]
+    if calendar_id:
+        return [(calendar_id, calendar_id)]
+    if calendar_name:
+        wanted = calendar_name.casefold().strip()
+        cals = list(
+            graph.request_paginated(
+                "/me/calendars", account_id, params={"$select": "id,name"}
+            )
+        )
+        for c in cals:
+            if c["name"].casefold().strip() == wanted:
+                return [(c["id"], c["name"])]
+        names = ", ".join(repr(c["name"]) for c in cals)
+        raise ValueError(f"Calendar {calendar_name!r} not found. Available: {names}")
+    return [(None, "default")]
+
+
+@mcp.tool
+def list_calendars(account_id: str) -> list[dict[str, Any]]:
+    """List all calendars of the account: own calendars and calendars shared with the user.
+
+    Use the returned id (or name) with list_events to read a specific calendar.
+    """
+    return list(
+        graph.request_paginated(
+            "/me/calendars", account_id, params={"$select": CALENDAR_SELECT}
+        )
+    )
+
+
 @mcp.tool
 def list_events(
     account_id: str,
     days_ahead: int = 7,
     days_back: int = 0,
     include_details: bool = True,
+    calendar_id: str | None = None,
+    calendar_name: str | None = None,
+    all_calendars: bool = False,
 ) -> list[dict[str, Any]]:
-    """List calendar events within specified date range, including recurring event instances"""
+    """List calendar events within specified date range, including recurring event instances.
+
+    By default only the primary calendar is read. Pass calendar_id or calendar_name
+    (see list_calendars) to read another calendar - including calendars shared with
+    the user - or all_calendars=True to read every calendar at once. Each event then
+    carries a calendar_name field.
+    """
     now = dt.datetime.now(dt.timezone.utc)
     start = (now - dt.timedelta(days=days_back)).isoformat()
     end = (now + dt.timedelta(days=days_ahead)).isoformat()
@@ -497,10 +553,20 @@ def list_events(
     else:
         params["$select"] = "id,subject,start,end,location,organizer,seriesMasterId"
 
-    # Use calendarView to get recurring event instances
-    events = list(
-        graph.request_paginated("/me/calendarView", account_id, params=params)
-    )
+    targets = _resolve_calendar_ids(account_id, calendar_id, calendar_name, all_calendars)
+    multi = len(targets) > 1 or targets[0][0] is not None
+
+    events: list[dict[str, Any]] = []
+    for cal_id, cal_name in targets:
+        path = f"/me/calendars/{cal_id}/calendarView" if cal_id else "/me/calendarView"
+        # Use calendarView to get recurring event instances
+        for ev in graph.request_paginated(path, account_id, params=params):
+            if multi:
+                ev["calendar_name"] = cal_name
+            events.append(ev)
+
+    if len(targets) > 1:
+        events.sort(key=lambda e: e.get("start", {}).get("dateTime", ""))
 
     return events
 
