@@ -30,7 +30,7 @@ def list_accounts() -> list[dict[str, str]]:
 
 
 @mcp.tool
-def authenticate_account() -> dict[str, str]:
+def authenticate_account() -> dict[str, Any]:
     """Authenticate a new Microsoft account using device flow authentication
 
     Returns authentication instructions and device code for the user to complete authentication.
@@ -63,7 +63,7 @@ def authenticate_account() -> dict[str, str]:
 
 
 @mcp.tool
-def complete_authentication(flow_cache: str) -> dict[str, str]:
+def complete_authentication(flow_cache: str) -> dict[str, Any]:
     """Complete the authentication process after the user has entered the device code
 
     Args:
