@@ -61,12 +61,12 @@ claude
 
 ### Calendar Tools
 
-> Fork note (HeeLoco): `list_calendars` and the calendar selection on `list_events` are additions of this fork — upstream only reads the primary calendar.
+> Fork note (HeeLoco): `list_calendars`, the calendar selection on `list_events` and the target calendar / all-day options of `create_event` are additions of this fork — upstream only reads the primary calendar.
 
 - **`list_calendars`** - List all calendars, own and shared with the user
 - **`list_events`** - List calendar events with details (optionally from a specific calendar via `calendar_id`/`calendar_name`, or `all_calendars=True`)
+- **`create_event`** - Create an event; optionally in another calendar (`calendar_id`/`calendar_name`, also shared calendars with edit rights), as a real all-day event (`is_all_day=True`, dates as `YYYY-MM-DD`, `end` = last day inclusive), with `show_as` and `reminder_minutes`
 - **`get_event`** - Get specific event details
-- **`create_event`** - Create events with location and attendees
 - **`update_event`** - Reschedule or modify events
 - **`delete_event`** - Cancel events
 - **`respond_event`** - Accept/decline/tentative response to invitations

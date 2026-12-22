@@ -580,23 +580,85 @@ def get_event(event_id: str, account_id: str) -> dict[str, Any]:
     return result
 
 
+SHOW_AS_VALUES = ("free", "tentative", "busy", "oof", "workingElsewhere", "unknown")
+
+
+def _all_day_range(start: str, end: str | None) -> tuple[str, str]:
+    """Midnight-to-midnight range for an all-day event.
+
+    start/end may be dates (YYYY-MM-DD) or datetimes; only the date part counts.
+    end is the LAST day of the event (inclusive); omitted = a single day. Graph
+    wants an exclusive end, so the day after end is sent.
+    """
+    try:
+        first = dt.date.fromisoformat(start[:10])
+        last = dt.date.fromisoformat(end[:10]) if end else first
+    except ValueError as e:
+        raise ValueError(f"All-day events need dates as YYYY-MM-DD: {e}") from e
+    if last < first:
+        raise ValueError(f"end {end!r} is before start {start!r}")
+    after = last + dt.timedelta(days=1)
+    return f"{first.isoformat()}T00:00:00", f"{after.isoformat()}T00:00:00"
+
+
 @mcp.tool
 def create_event(
     account_id: str,
     subject: str,
     start: str,
-    end: str,
+    end: str | None = None,
     location: str | None = None,
     body: str | None = None,
     attendees: str | list[str] | None = None,
     timezone: str = "UTC",
+    calendar_id: str | None = None,
+    calendar_name: str | None = None,
+    is_all_day: bool = False,
+    show_as: str | None = None,
+    reminder_minutes: int | None = None,
 ) -> dict[str, Any]:
-    """Create a calendar event"""
-    event = {
+    """Create a calendar event.
+
+    By default the event goes to the primary calendar. Pass calendar_id or
+    calendar_name (see list_calendars, name match is case-insensitive) to write
+    into another calendar, including calendars shared with the user with edit
+    rights (canEdit).
+
+    is_all_day=True creates a real all-day event: start (and optionally end) as
+    YYYY-MM-DD, end = LAST day inclusive, omitted for a single day; use the
+    local timezone (e.g. "Europe/Berlin"), otherwise the event shifts in clients.
+    Timed events need end as a datetime.
+
+    show_as: free, tentative, busy, oof, workingElsewhere, unknown (Outlook's
+    default is busy). reminder_minutes: minutes before start (for all-day events
+    counted from midnight, e.g. 360 = 18:00 the day before); negative = no
+    reminder; omitted = calendar default.
+    """
+    if is_all_day:
+        start, end = _all_day_range(start, end)
+    elif not end:
+        raise ValueError("end is required for events that are not all-day")
+
+    event: dict[str, Any] = {
         "subject": subject,
         "start": {"dateTime": start, "timeZone": timezone},
         "end": {"dateTime": end, "timeZone": timezone},
     }
+    if is_all_day:
+        event["isAllDay"] = True
+
+    if show_as:
+        match = {v.casefold(): v for v in SHOW_AS_VALUES}.get(show_as.casefold())
+        if not match:
+            raise ValueError(f"show_as must be one of {', '.join(SHOW_AS_VALUES)}")
+        event["showAs"] = match
+
+    if reminder_minutes is not None:
+        if reminder_minutes < 0:
+            event["isReminderOn"] = False
+        else:
+            event["isReminderOn"] = True
+            event["reminderMinutesBeforeStart"] = reminder_minutes
 
     if location:
         event["location"] = {"displayName": location}
@@ -610,9 +672,15 @@ def create_event(
             {"emailAddress": {"address": a}, "type": "required"} for a in attendees_list
         ]
 
-    result = graph.request("POST", "/me/events", account_id, json=event)
+    targets = _resolve_calendar_ids(account_id, calendar_id, calendar_name, False)
+    cal_id, cal_name = targets[0]
+    path = f"/me/calendars/{cal_id}/events" if cal_id else "/me/events"
+
+    result = graph.request("POST", path, account_id, json=event)
     if not result:
         raise ValueError("Failed to create event")
+    if cal_id:
+        result["calendar_name"] = cal_name
     return result
 
 
