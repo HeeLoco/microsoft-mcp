@@ -61,12 +61,12 @@ claude
 
 ### Calendar Tools
 
-> Fork note (HeeLoco): `list_calendars`, the calendar selection on `list_events` and the target calendar / all-day options of `create_event` are additions of this fork — upstream only reads the primary calendar.
+> Fork note (HeeLoco): `list_calendars`, the calendar selection on `list_events` and the target calendar / all-day options on `create_event` are additions of this fork — upstream only reads and writes the primary calendar.
 
 - **`list_calendars`** - List all calendars, own and shared with the user
 - **`list_events`** - List calendar events with details (optionally from a specific calendar via `calendar_id`/`calendar_name`, or `all_calendars=True`)
-- **`create_event`** - Create an event; optionally in another calendar (`calendar_id`/`calendar_name`, also shared calendars with edit rights), as a real all-day event (`is_all_day=True`, dates as `YYYY-MM-DD`, `end` = last day inclusive), with `show_as` and `reminder_minutes`
 - **`get_event`** - Get specific event details
+- **`create_event`** - Create events with location and attendees; optionally in another calendar (`calendar_id`/`calendar_name`, also calendars shared with edit rights; read-only calendars are refused), as all-day event (`is_all_day=True`, dates `YYYY-MM-DD`, `end` exclusive and optional, time zone defaults to `Europe/Berlin`), with `show_as` and `reminder_minutes`
 - **`update_event`** - Reschedule or modify events
 - **`delete_event`** - Cancel events
 - **`respond_event`** - Accept/decline/tentative response to invitations
@@ -182,12 +182,15 @@ account_id = accounts[0]["account_id"]
 send_email(account_id, "user@example.com", "Subject", "Body")
 list_emails(account_id, limit=10, include_body=True)
 create_event(account_id, "Meeting", "2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z")
+# all-day event in a shared calendar (end omitted = one day)
+create_event(account_id, "Urlaub", "2026-12-24", calendar_name="Time-Boxing und Notes", is_all_day=True)
 ```
 
 ## Development
 
 ```bash
-# Run tests
+# Run tests (tests/test_calendar_unit.py runs offline with a mocked Graph;
+# the integration tests are skipped without MICROSOFT_MCP_CLIENT_ID)
 uv run pytest tests/ -v
 
 # Type checking

@@ -1,8 +1,9 @@
 import base64
 import datetime as dt
 import pathlib as pl
-from typing import Any
+from typing import Annotated, Any
 from fastmcp import FastMCP
+from pydantic import Field
 from . import graph, auth
 
 mcp = FastMCP("microsoft-mcp")
@@ -472,6 +473,48 @@ def reply_all_email(account_id: str, email_id: str, body: str) -> dict[str, str]
 
 
 CALENDAR_SELECT = "id,name,owner,canEdit,canShare,isDefaultCalendar,color"
+# fields needed to pick a calendar by name and to check write access
+CALENDAR_LOOKUP_SELECT = "id,name,canEdit"
+# all-day events need a real time zone: midnight in UTC is not midnight at home,
+# and clients in another zone would show the event shifted across two days
+DEFAULT_ALL_DAY_TIMEZONE = "Europe/Berlin"
+
+
+def _list_calendars_brief(account_id: str) -> list[dict[str, Any]]:
+    return list(
+        graph.request_paginated(
+            "/me/calendars", account_id, params={"$select": CALENDAR_LOOKUP_SELECT}
+        )
+    )
+
+
+def _find_calendar_by_name(account_id: str, calendar_name: str) -> dict[str, Any]:
+    """Resolve a calendar name via GET /me/calendars.
+
+    Exact match first, then case-insensitive (ignoring surrounding blanks).
+    Raises ValueError listing the available calendars when nothing or more
+    than one calendar matches.
+    """
+    cals = _list_calendars_brief(account_id)
+    names = ", ".join(repr(c.get("name", "")) for c in cals)
+
+    matches = [c for c in cals if c.get("name") == calendar_name]
+    if not matches:
+        wanted = calendar_name.casefold().strip()
+        matches = [
+            c for c in cals if c.get("name", "").casefold().strip() == wanted
+        ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ValueError(
+            f"Calendar {calendar_name!r} not found. Available calendars: {names}"
+        )
+    raise ValueError(
+        f"Calendar name {calendar_name!r} is ambiguous ({len(matches)} calendars "
+        f"match). Pass calendar_id instead (see list_calendars). "
+        f"Available calendars: {names}"
+    )
 
 
 def _resolve_calendar_ids(
@@ -482,34 +525,97 @@ def _resolve_calendar_ids(
 ) -> list[tuple[str | None, str]]:
     """Return [(calendar_id_or_None_for_default, calendar_name)] to query."""
     if all_calendars:
-        cals = list(
-            graph.request_paginated(
-                "/me/calendars", account_id, params={"$select": "id,name"}
-            )
-        )
-        return [(c["id"], c["name"]) for c in cals]
+        return [(c["id"], c["name"]) for c in _list_calendars_brief(account_id)]
     if calendar_id:
         return [(calendar_id, calendar_id)]
     if calendar_name:
-        wanted = calendar_name.casefold().strip()
-        cals = list(
-            graph.request_paginated(
-                "/me/calendars", account_id, params={"$select": "id,name"}
-            )
-        )
-        for c in cals:
-            if c["name"].casefold().strip() == wanted:
-                return [(c["id"], c["name"])]
-        names = ", ".join(repr(c["name"]) for c in cals)
-        raise ValueError(f"Calendar {calendar_name!r} not found. Available: {names}")
+        c = _find_calendar_by_name(account_id, calendar_name)
+        return [(c["id"], c["name"])]
     return [(None, "default")]
+
+
+def _resolve_write_calendar(
+    account_id: str, calendar_id: str | None, calendar_name: str | None
+) -> tuple[str | None, str | None]:
+    """(calendar id, name) to write into; (None, None) for the primary calendar.
+
+    Refuses calendars the account may only read (canEdit false), e.g. a
+    calendar shared without edit rights or a subscribed holiday calendar.
+    """
+    if calendar_id:
+        cal = graph.request(
+            "GET",
+            f"/me/calendars/{calendar_id}",
+            account_id,
+            params={"$select": CALENDAR_LOOKUP_SELECT},
+        )
+        if not cal:
+            raise ValueError(f"Calendar with ID {calendar_id!r} not found")
+    elif calendar_name:
+        cal = _find_calendar_by_name(account_id, calendar_name)
+    else:
+        return None, None
+
+    if cal.get("canEdit") is False:
+        raise ValueError(
+            f"Calendar {cal.get('name', calendar_id)!r} is read-only for this "
+            f"account (canEdit=false): it is shared without edit rights or is a "
+            f"subscribed calendar. Ask the owner for edit rights or pick another "
+            f"calendar."
+        )
+    return cal["id"], cal.get("name", calendar_id)
+
+
+def _parse_all_day_bound(value: str, field: str) -> dt.date:
+    """Date of an all-day bound: 'YYYY-MM-DD' or an ISO datetime at midnight."""
+    value = value.strip()
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        pass
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(
+            f"All-day event: {field} {value!r} is not a date (YYYY-MM-DD) "
+            f"or an ISO datetime"
+        ) from None
+    if parsed.time() != dt.time(0, 0):
+        raise ValueError(
+            f"All-day event: {field} {value!r} must be at midnight (00:00:00). "
+            f"Pass just the date (YYYY-MM-DD) instead."
+        )
+    return parsed.date()
+
+
+def _normalize_all_day(start: str, end: str | None) -> tuple[str, str]:
+    """Start/end of an all-day event as midnight datetimes, end exclusive.
+
+    A missing end, or an end on the start day, makes a one-day event (end =
+    next day 00:00). A multi-day event ends at 00:00 of the day after its
+    last day.
+    """
+    start_date = _parse_all_day_bound(start, "start")
+    if end is None or not end.strip():
+        end_date = start_date + dt.timedelta(days=1)
+    else:
+        end_date = _parse_all_day_bound(end, "end")
+        if end_date == start_date:
+            end_date = start_date + dt.timedelta(days=1)
+        elif end_date < start_date:
+            raise ValueError(
+                f"All-day event: end {end!r} is before start {start!r}"
+            )
+    fmt = "%Y-%m-%dT00:00:00"
+    return start_date.strftime(fmt), end_date.strftime(fmt)
 
 
 @mcp.tool
 def list_calendars(account_id: str) -> list[dict[str, Any]]:
     """List all calendars of the account: own calendars and calendars shared with the user.
 
-    Use the returned id (or name) with list_events to read a specific calendar.
+    Use the returned id (or name) with list_events to read a specific calendar
+    and with create_event to write into it (only where canEdit is true).
     """
     return list(
         graph.request_paginated(
@@ -583,66 +689,103 @@ def get_event(event_id: str, account_id: str) -> dict[str, Any]:
 SHOW_AS_VALUES = ("free", "tentative", "busy", "oof", "workingElsewhere", "unknown")
 
 
-def _all_day_range(start: str, end: str | None) -> tuple[str, str]:
-    """Midnight-to-midnight range for an all-day event.
-
-    start/end may be dates (YYYY-MM-DD) or datetimes; only the date part counts.
-    end is the LAST day of the event (inclusive); omitted = a single day. Graph
-    wants an exclusive end, so the day after end is sent.
-    """
-    try:
-        first = dt.date.fromisoformat(start[:10])
-        last = dt.date.fromisoformat(end[:10]) if end else first
-    except ValueError as e:
-        raise ValueError(f"All-day events need dates as YYYY-MM-DD: {e}") from e
-    if last < first:
-        raise ValueError(f"end {end!r} is before start {start!r}")
-    after = last + dt.timedelta(days=1)
-    return f"{first.isoformat()}T00:00:00", f"{after.isoformat()}T00:00:00"
-
-
 @mcp.tool
 def create_event(
     account_id: str,
     subject: str,
-    start: str,
-    end: str | None = None,
+    start: Annotated[
+        str,
+        Field(
+            description='Local ISO datetime without offset, e.g. "2026-12-24T18:00:00"; '
+            'for all-day events a date, e.g. "2026-12-24"'
+        ),
+    ],
+    end: Annotated[
+        str | None,
+        Field(
+            description="Required for timed events. For all-day events exclusive "
+            "(the day after the last day) and optional: omit for a one-day event"
+        ),
+    ] = None,
     location: str | None = None,
     body: str | None = None,
     attendees: str | list[str] | None = None,
-    timezone: str = "UTC",
-    calendar_id: str | None = None,
-    calendar_name: str | None = None,
-    is_all_day: bool = False,
-    show_as: str | None = None,
-    reminder_minutes: int | None = None,
+    timezone: Annotated[
+        str | None,
+        Field(
+            description='IANA time zone of start/end, e.g. "Europe/Berlin". '
+            'Default: "UTC" for timed events, "Europe/Berlin" for all-day events'
+        ),
+    ] = None,
+    calendar_id: Annotated[
+        str | None,
+        Field(
+            description="ID of the target calendar (see list_calendars). "
+            "Default: primary calendar"
+        ),
+    ] = None,
+    calendar_name: Annotated[
+        str | None,
+        Field(
+            description='Name of the target calendar, e.g. "Time-Boxing und Notes" '
+            "(exact, else case-insensitive). Default: primary calendar"
+        ),
+    ] = None,
+    is_all_day: Annotated[
+        bool,
+        Field(description="Create an all-day event; start/end are then dates"),
+    ] = False,
+    show_as: Annotated[
+        str | None,
+        Field(
+            description="free, tentative, busy, oof, workingElsewhere or unknown. "
+            "Default: Outlook's default (busy)"
+        ),
+    ] = None,
+    reminder_minutes: Annotated[
+        int | None,
+        Field(
+            description="Reminder in minutes before start; for all-day events "
+            "counted from 00:00, e.g. 360 = 18:00 the evening before. Negative = "
+            "no reminder. Default: calendar default"
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """Create a calendar event.
 
-    By default the event goes to the primary calendar. Pass calendar_id or
-    calendar_name (see list_calendars, name match is case-insensitive) to write
-    into another calendar, including calendars shared with the user with edit
-    rights (canEdit).
+    Target calendar: by default the primary calendar. Pass calendar_name
+    (e.g. "Time-Boxing und Notes") or calendar_id (see list_calendars) to
+    write into another calendar, including calendars shared with the user
+    with edit rights. Read-only calendars (canEdit=false) are refused.
 
-    is_all_day=True creates a real all-day event: start (and optionally end) as
-    YYYY-MM-DD, end = LAST day inclusive, omitted for a single day; use the
-    local timezone (e.g. "Europe/Berlin"), otherwise the event shifts in clients.
-    Timed events need end as a datetime.
+    Timed event: start and end are local ISO datetimes without offset, e.g.
+    "2026-12-24T18:00:00", interpreted in `timezone` (IANA name such as
+    "Europe/Berlin"; default "UTC"). end is required.
 
-    show_as: free, tentative, busy, oof, workingElsewhere, unknown (Outlook's
-    default is busy). reminder_minutes: minutes before start (for all-day events
-    counted from midnight, e.g. 360 = 18:00 the day before); negative = no
-    reminder; omitted = calendar default.
+    All-day event: set is_all_day=True and pass dates, e.g. start="2026-12-24".
+    end is exclusive (the day after the last day) and optional: omit it for a
+    one-day event; a 3-day event Dec 24-26 is start="2026-12-24",
+    end="2026-12-27". Times other than 00:00 are rejected. timezone defaults
+    to "Europe/Berlin" for all-day events.
+
+    show_as / reminder_minutes: see the parameter descriptions. Example: waste
+    pickup day, shown as free, reminder 18:00 the evening before:
+    start="2026-12-24", is_all_day=True, show_as="free", reminder_minutes=360.
     """
     if is_all_day:
-        start, end = _all_day_range(start, end)
-    elif not end:
-        raise ValueError("end is required for events that are not all-day")
+        start, end = _normalize_all_day(start, end)
+        tz = timezone or DEFAULT_ALL_DAY_TIMEZONE
+    else:
+        if not end:
+            raise ValueError(
+                "end is required for a timed event (or set is_all_day=True)"
+            )
+        tz = timezone or "UTC"
 
     event: dict[str, Any] = {
         "subject": subject,
-        "start": {"dateTime": start, "timeZone": timezone},
-        "end": {"dateTime": end, "timeZone": timezone},
+        "start": {"dateTime": start, "timeZone": tz},
+        "end": {"dateTime": end, "timeZone": tz},
     }
     if is_all_day:
         event["isAllDay"] = True
@@ -672,8 +815,7 @@ def create_event(
             {"emailAddress": {"address": a}, "type": "required"} for a in attendees_list
         ]
 
-    targets = _resolve_calendar_ids(account_id, calendar_id, calendar_name, False)
-    cal_id, cal_name = targets[0]
+    cal_id, cal_name = _resolve_write_calendar(account_id, calendar_id, calendar_name)
     path = f"/me/calendars/{cal_id}/events" if cal_id else "/me/events"
 
     result = graph.request("POST", path, account_id, json=event)
